@@ -1,8 +1,7 @@
-debug/
-debug_visualize/
+debug*/
 output_frames/
 .vscode/
 .venv/
 __pycache__/
-*.bak*
+*.bak
 *.tif

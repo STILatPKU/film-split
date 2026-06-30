@@ -26,7 +26,7 @@ from split_film import (
     find_film_strips,
     strip_white_margins,
     detect_frame_boundaries,
-    trim_black_border,
+    _compute_perframe_trim_bounds,
     _compute_uniform_trim,
     auto_detect_num_frames,
     read_tiff,
@@ -101,35 +101,11 @@ def visualize_trim_boxes(strip: np.ndarray, boundaries: list[int],
     raw_crops = [strip[:, boundaries[i]:boundaries[i+1]].copy()
                  for i in range(num)]
 
+    # 用主算法的 _compute_perframe_trim_bounds / _compute_uniform_trim 计算裁切框
     if trim_mode == "uniform" and num > 1:
-        ux0, uy0, ux1, uy1 = _compute_uniform_trim(raw_crops)
-        # 将统一裁切框映射到 strip 坐标系
-        # （注意：uniform trim 返回的是 crop 内坐标，而 crops 对齐 top）
-        trim_boxes = [(ux0, uy0, ux1, uy1) for _ in range(num)]
+        trim_boxes = _compute_uniform_trim(raw_crops, period=0)
     else:
-        trim_boxes = []
-        for crop in raw_crops:
-            hc, wc = crop.shape[:2]
-            # 模拟 trim_black_border 的裁切逻辑
-            g = cv2.cvtColor(crop, cv2.COLOR_RGB2GRAY) if crop.ndim == 3 else crop
-            g8 = cv2.normalize(g, None, 0, 255, cv2.NORM_MINMAX).astype(np.uint8)
-            mask = ((g8 > 10) & (g8 < 245)).astype(np.uint8) * 255
-            mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE,
-                                    cv2.getStructuringElement(cv2.MORPH_RECT, (15, 15)))
-            contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-            if contours:
-                cnt = max(contours, key=cv2.contourArea)
-                x, y, wc2, hc2 = cv2.boundingRect(cnt)
-                if wc2 >= wc * 0.3 and hc2 >= hc * 0.3:
-                    x0 = max(0, x - 6)
-                    y0 = max(0, y - 6)
-                    x1 = min(wc, x + wc2 + 6)
-                    y1 = min(hc, y + hc2 + 6)
-                    trim_boxes.append((x0, y0, x1, y1))
-                else:
-                    trim_boxes.append((0, 0, wc, hc))
-            else:
-                trim_boxes.append((0, 0, wc, hc))
+        trim_boxes = _compute_perframe_trim_bounds(raw_crops, period=0)
 
     if scale != 1.0:
         vis = _downscale(vis, scale)
@@ -183,8 +159,8 @@ def visualize_dark_profile(strip: np.ndarray, boundaries: list[int],
 
     # 画 profile 曲线
     for x in range(n - 1):
-        y1 = prof_h - 1 - int(float(p_norm[x]) / 255.0 * (prof_h - 20))
-        y2 = prof_h - 1 - int(float(p_norm[x + 1]) / 255.0 * (prof_h - 20))
+        y1 = prof_h - 1 - int(float(p_norm[x].item()) / 255.0 * (prof_h - 20))
+        y2 = prof_h - 1 - int(float(p_norm[x + 1].item()) / 255.0 * (prof_h - 20))
         x1_p = int(x / n * (prof_img.shape[1] - 1))
         x2_p = int((x + 1) / n * (prof_img.shape[1] - 1))
         cv2.line(prof_img, (x1_p, y1), (x2_p, y2), (80, 80, 80), 1)

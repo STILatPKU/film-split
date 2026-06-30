@@ -1,30 +1,24 @@
 #!/usr/bin/env python3
 """
-split_film.py — 自动识别胶片扫描件(TIFF)中的胶卷照片，提取为单张图片。
+split_film.py — 胶片扫描件自动识别与照片提取工具。
 
-原理：
-  1. 在白色背景上找到各条胶卷段的四边形轮廓，每条独立透视矫正
-  2. 裁掉条带两侧白边，利用片基黑色条带的周期分布定位切割位置
-  3. 按周期裁切并保存为单张 TIFF（支持统一裁切模式）
+将冲扫店发回的 TIFF 扫描件中的胶卷条自动识别、透视矫正、周期切分、
+黑边裁切，输出为单张 TIFF 照片文件。
 
-用法：
-  python split_film.py -i 图像001.tif
-  python split_film.py -i 图像001.tif --trim uniform
-  python split_film.py -i 图像001.tif --trim none
+处理流程：
+  1. 白底上检测四边形胶卷条 → 各自独立透视矫正为水平矩形
+  2. 裁掉条带两侧扫描白边
+  3. 暗像素列剖面 → 自相关周期估计 → 画幅数自动检测
+  4. 双黑带锁定 + 中心锚点对称切分 → 画幅切割
+  5. 跨帧验证 + 推断裁剪 → 黑边裁切 (per-frame / uniform)
+  6. 输出 uint16 TIFF (Deflate 压缩)
 
-裁切模式：
-  per-frame  逐帧独立裁黑边（默认）
-  uniform    同段统一裁切（推荐，保证同一段尺寸一致）
-  none       不裁切，保留原始裁切区域
+用法示例：
+  python split_film.py -i 图像001.tif              # 默认: 统一裁切(推荐)
+  python split_film.py -i 图像001.tif --trim per-frame  # 逐帧独立裁
+  python split_film.py -i 图像001.tif --trim none -v  # 不裁黑边 + 详细输出
 
-输出：
-  {outdir}/{文件名}/{文件名}-01.tif
-  {outdir}/{文件名}/{文件名}-02.tif
-  ...
-
-注意：
-  - 首末张照片可能缺少片基黑边（扫描切割导致），边缘亮部豁免
-  - 同一胶卷段内照片宽度由周期决定，高度一致
+完整文档见 README.md。
 """
 
 import os
@@ -37,14 +31,7 @@ import tifffile
 #  全局常量
 # ════════════════════════════════════════════════════════════════
 
-# 胶片条带检测
-STRIP_MIN_AREA_RATIO = 0.05      # 轮毂面积/全图面积最小比
-STRIP_MIN_ASPECT = 3.0           # 条带细长比下限
-CONTOUR_APPROX_EPS = 0.02        # 多边形逼近精度
-DOWNCALE_MAX_DIM = 2000          # 缩小检测的最大边长
-
 # 白边裁切
-WHITE_THRESHOLD = 245            # 8-bit 白边截止值
 MARGIN_PAD = 15                  # 裁边保留余量
 
 # 暗像素剖面
@@ -65,11 +52,9 @@ SNAP_HALF_FRAC = 0.08            # 黑带锁定搜索窗口(相对周期)
 
 # 黑边裁切
 TRIM_PAD = 6                     # 裁切保留余量
-TRIM_THRESH = 10                 # 内容/黑边区分阈值
 TRIM_MIN_SIZE = 0.3              # 最小内容占比
 
 # 画幅数自动检测
-NUM_FRAME_RANGE = (2, 15)        # 合理画幅数范围
 AUTO_SAMPLE_COUNT = 200          # 候选均匀采样数
 AUTO_TOP_PEAKS = 20              # 自相关峰值选入数
 BRIGHT_RATIO_THR = 0.6           # 亮度惩罚触发阈值
@@ -457,65 +442,462 @@ def detect_frame_boundaries(strip: np.ndarray, num_frames: int
 # ════════════════════════════════════════════════════════════════
 
 
-def trim_black_border(crop: np.ndarray, pad: int = TRIM_PAD) -> np.ndarray:
-    """裁掉单张照片四周的黑框。"""
-    gray = cv2.cvtColor(crop, cv2.COLOR_RGB2GRAY) if crop.ndim == 3 else crop
-    gray8 = cv2.normalize(gray, None, 0, 255, cv2.NORM_MINMAX).astype(np.uint8)
-    h, w = gray8.shape
+def _trim_content_bbox(gray: np.ndarray, pad: int = TRIM_PAD,
+                       dark_thr: int | None = None
+                       ) -> tuple[int, int, int, int]:
+    """基于暗像素比例扫描找到照片内容区域的边界框。
 
-    # 双阈值 mask：排除黑边(≤TRIM_THRESH)和白边(≥245)
-    mask = ((gray8 > TRIM_THRESH) & (gray8 < 245)).astype(np.uint8) * 255
-    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE,
-                            cv2.getStructuringElement(cv2.MORPH_RECT, (15, 15)))
-    contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    if not contours:
-        return crop
-    cnt = max(contours, key=cv2.contourArea)
-    x, y, cw, ch = cv2.boundingRect(cnt)
-    if cw < w * TRIM_MIN_SIZE or ch < h * TRIM_MIN_SIZE:
-        return crop
-    x0 = max(0, x - pad)
-    y0 = max(0, y - pad)
-    x1 = min(w, x + cw + pad)
-    y1 = min(h, y + ch + pad)
-    return crop[y0:y1, x0:x1].copy()
+    思路：将"黑边"定义为像素值低于自适应阈值的像素。
+    对每列/每行统计暗像素比例，找到比例突降的区域边界，
+    即为内容区与黑边的分界线。
+
+    在 16-bit 原始数据上操作，避免归一化放大黑边。
+    列和行方向使用相同的保守阈值 0.40。
+
+    返回 (x0, y0, x1, y1)。
+    """
+    h, w = gray.shape
+
+    # 暗阈值：取全量程的 7.6%（5000/65535），自适应位深度
+    # 片基黑边亮度 ≈ 扫描仪最暗值的 7.6%，各帧一致
+    max_val = float(np.iinfo(gray.dtype).max) if gray.dtype.kind == 'u' else 65535.0
+    if dark_thr is None:
+        dark_thr = int(max_val * 0.076)
+
+    # 列/行方向暗像素比例
+    dark_col = (gray <= dark_thr).mean(axis=0).astype(np.float32)
+    dark_row = (gray <= dark_thr).mean(axis=1).astype(np.float32)
+    dark_col = cv2.GaussianBlur(dark_col.reshape(1, -1), (1, 15), 0).reshape(-1)
+    dark_row = cv2.GaussianBlur(dark_row.reshape(-1, 1), (15, 1), 0).reshape(-1)
+
+    # 固定比例阈值：片基暗比例通常0.37-0.99，内容0.01-0.15
+    # 两个方向统一用保守值，宁可多留黑边也不误裁内容。
+    # 检测不出的帧由跨帧验证+推断修正。
+    ratio_col = ratio_row = 0.40
+
+    # 连续最少通过列数：排除孤立噪点列
+    RUN_MIN = 8
+
+    def _find_bounds(proj: np.ndarray, size: int, thr: float
+                     ) -> tuple[int, int]:
+        ok = (proj < thr).astype(np.int8)
+        # 从左到右，找第一个连续 RUN_MIN 列通过的起点
+        left = 0
+        for col in range(size - RUN_MIN):
+            if ok[col:col + RUN_MIN].sum() == RUN_MIN:
+                left = col
+                break
+        else:
+            left = 0
+        # 从右到左
+        right = size
+        for col in range(size - RUN_MIN, -1, -1):
+            if ok[col:col + RUN_MIN].sum() == RUN_MIN:
+                right = col + RUN_MIN
+                break
+        return max(0, left - pad), min(size, right + pad)
+
+    x0, x1 = _find_bounds(dark_col, w, ratio_col)
+    y0, y1 = _find_bounds(dark_row, h, ratio_row)
+    return x0, y0, x1, y1
 
 
-def _compute_uniform_trim(strip_crops: list[np.ndarray], pad: int = TRIM_PAD
-                          ) -> tuple[int, int, int, int]:
-    """对一批画幅计算统一的裁切区域，确保同一胶卷段尺寸一致。"""
-    boxes = []
+# ════════════════════════════════════════════════════════════════
+#  跨帧验证 & 推断裁剪（PRD 优化算法）
+# ════════════════════════════════════════════════════════════════
+
+
+def _detect_all_frame_bboxes(strip_crops: list[np.ndarray], pad: int = TRIM_PAD,
+                              dark_thr: int | None = None
+                              ) -> list[tuple[int, int, int, int, int, int]]:
+    """批量检测所有画幅的内容区边界框。
+
+    对每帧调用 _trim_content_bbox，统一返回 (x0, y0, x1, y1, w, h) 格式。
+    """
+    if dark_thr is None:
+        # 取第一帧的 dtype 确定位深度，dark_thr = 全量程的 7.6%
+        sample = strip_crops[0]
+        sample_gray = cv2.cvtColor(sample, cv2.COLOR_RGB2GRAY) if sample.ndim == 3 else sample
+        max_val = float(np.iinfo(sample_gray.dtype).max) if sample_gray.dtype.kind == 'u' else 65535.0
+        dark_thr = int(max_val * 0.076)
+
+    results = []
     for crop in strip_crops:
         gray = cv2.cvtColor(crop, cv2.COLOR_RGB2GRAY) if crop.ndim == 3 else crop
-        gray8 = cv2.normalize(gray, None, 0, 255, cv2.NORM_MINMAX).astype(np.uint8)
-        h, w = gray8.shape
+        h, w = gray.shape
+        x0, y0, x1, y1 = _trim_content_bbox(gray, pad=pad, dark_thr=dark_thr)
+        if (x1 - x0) < w * TRIM_MIN_SIZE or (y1 - y0) < h * TRIM_MIN_SIZE:
+            x0, y0, x1, y1 = 0, 0, w, h
+        results.append((x0, y0, x1, y1, w, h))
+    return results
 
-        mask = ((gray8 > TRIM_THRESH) & (gray8 < 245)).astype(np.uint8) * 255
-        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE,
-                                cv2.getStructuringElement(cv2.MORPH_RECT, (15, 15)))
-        contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-        if not contours:
-            boxes.append((0, 0, w, h))
+
+def _validate_frame_detections(per_frame_data: list, num_frames: int,
+                               phys_cut_left: bool = False,
+                               phys_cut_right: bool = False
+                               ) -> tuple[list[bool], dict]:
+    """验证各帧的黑边检测结果，标记识别错误的帧。
+
+    内部帧（索引 1..N-2）验证规则：
+      - 总裁切量 < 10px → 未检测到黑边（如暗帧）→ invalid
+      - 内容宽度偏离中位数 > 5% → invalid
+      - 左侧/右侧黑边宽度偏离对应中位数 > 100% → invalid
+
+    首末帧验证规则（按优先级）：
+      1. 内容宽度 > 内部中位数 × 1.02 → invalid（包含邻域黑带）
+      2. 首帧右侧黑边 > 平均值 × 2.0 → invalid
+      3. 末帧左侧黑边 > 平均值 × 2.0 → invalid
+      4. 物理切割首帧且 left_m == 0 → valid（严格检查，缺左黑边）
+      5. 物理切割末帧且 right_m == 0 → valid（严格检查，缺右黑边）
+      6. 内容宽度 < 内部中位数 × 0.975 → invalid（偏窄）
+      7. 否则 → valid
+
+    注意：物理切割侧残留黑边 > 0 会导致帧被标记为 invalid，
+    此时转由 _infer_frame_bounds 用 right_margin/left_margin 修正。
+
+    返回:
+      valid_flags: list[bool] — 每帧是否被正确识别
+      stats: dict — 包含 median_width, avg_left_margin, avg_right_margin 等
+    """
+    n = len(per_frame_data)
+    if n < 3:
+        return [True] * n, {}
+
+    internal = list(range(1, n - 1))
+
+    widths = [per_frame_data[i][2] - per_frame_data[i][0] for i in internal]
+    left_margins = [per_frame_data[i][0] for i in internal]
+    right_margins = [per_frame_data[i][4] - per_frame_data[i][2] for i in internal]
+
+    median_w = float(np.median(widths)) if widths else 0.0
+    # 用中位数（代替均值）排除异常值影响
+    avg_left = float(np.median(left_margins)) if left_margins else 0.0
+    avg_right = float(np.median(right_margins)) if right_margins else 0.0
+
+    stats = {
+        'median_width': median_w,
+        'avg_left_margin': avg_left,
+        'avg_right_margin': avg_right,
+        'num_internal': len(internal),
+    }
+
+    valid = [True] * n
+
+    for idx in internal:
+        x0, _, x1, _, w, _ = per_frame_data[idx]
+        fw = x1 - x0
+        left_m = x0
+        right_m = w - x1
+        total_trim = w - fw
+
+        # 总裁切量 < 10px → 未检测到黑边，标记无效
+        if total_trim < 10:
+            valid[idx] = False
             continue
-        cnt = max(contours, key=cv2.contourArea)
-        x, y, cw, ch = cv2.boundingRect(cnt)
-        if cw < w * TRIM_MIN_SIZE or ch < h * TRIM_MIN_SIZE:
-            boxes.append((0, 0, w, h))
+
+        # 宽度偏差 > 5% → 识别错误
+        if median_w > 1 and abs(fw - median_w) / median_w > 0.05:
+            valid[idx] = False
+            continue
+
+        # 左侧位置偏差超过平均值的 100%
+        if avg_left > 2 and abs(left_m - avg_left) > avg_left:
+            valid[idx] = False
+            continue
+
+        # 右侧位置偏差超过平均值的 100%
+        if avg_right > 2 and abs(right_m - avg_right) > avg_right:
+            valid[idx] = False
+            continue
+
+    # 首末帧
+    FIRSTLAST_TOLERANCE = 1.02
+    if n > 1 and median_w > 0:
+        for idx in [0, n - 1]:
+            x0_f, _, x1_f, _, w_f, _ = per_frame_data[idx]
+            fw = x1_f - x0_f
+            left_m = x0_f
+            right_m = w_f - x1_f
+            is_first = (idx == 0)
+            is_last = (idx == n - 1)
+            is_phys_cut = (is_first and phys_cut_left) or (is_last and phys_cut_right)
+
+            # 条件1：内容比内部更宽，或者首帧右侧/末帧左侧偏离>100%
+            right_bad = (avg_right > 2 and right_m > avg_right * 2.0)
+            left_bad = (avg_left > 2 and left_m > avg_left * 2.0)
+            if fw > median_w * FIRSTLAST_TOLERANCE:
+                valid[idx] = False
+            elif is_first and right_bad:
+                valid[idx] = False
+            elif is_last and left_bad:
+                valid[idx] = False
+            # 条件2：物理切割且切割侧没有识别黑边 → 合格
+            elif is_phys_cut:
+                cut_side_ok = (is_first and left_m == 0) or (is_last and right_m == 0)
+                valid[idx] = cut_side_ok
+            # 条件3：内容偏窄 → 不合格
+            elif fw < median_w * 0.975:
+                valid[idx] = False
+            else:
+                valid[idx] = True
+
+    return valid, stats
+
+
+def _pick_median_even_larger(values: list) -> float:
+    """取中位数，偶数个时选偏大的那个。"""
+    s = sorted(values)
+    if not s:
+        return 0.0
+    if len(s) % 2 == 1:
+        return float(s[len(s) // 2])
+    mid = len(s) // 2
+    return float(max(s[mid - 1], s[mid]))
+
+
+def _infer_frame_bounds(i: int, per_frame_data: list, valid: list[bool],
+                         crop_w: int,
+                         phys_cut_left: bool = False,
+                         phys_cut_right: bool = False
+                         ) -> tuple[int, int]:
+    """推断裁剪：基于邻近正确帧推算第 i 帧的裁切范围 (x0, x1)。
+
+    基本策略：
+      - 左侧参考帧更近 → 用其右边界 x1 对齐本帧右边界 → x0 = x1 - crop_w
+      - 右侧参考帧更近 → 用其左边界 x0 对齐本帧左边界 → x1 = x0 + crop_w
+
+    物理切割首帧（raw_w < period）：
+      各帧 raw_w 不同，直接用参考帧的绝对 x1 会偏右。
+      改用 right_margin 对齐：x1 = w_i - (w_ref - x1_ref)，
+      因为各帧右侧黑边宽度一致。
+
+    物理切割末帧（raw_w < period）：
+      改用 left_margin 对齐：x0 = (x0_ref)（左边界对齐）。
+
+    若最近正确帧在对面侧（物理切割首帧只有右侧帧等），回退中位数。
+
+    返回 (x0, x1)。
+    """
+    n = len(per_frame_data)
+
+    # 向两侧找最近正确帧
+    k = None  # 右侧距离
+    for t in range(1, n - i):
+        if valid[i + t]:
+            k = t
+            break
+
+    j = None  # 左侧距离
+    for t in range(1, i + 1):
+        if valid[i - t]:
+            j = t
+            break
+
+    w_i = per_frame_data[i][4]
+    is_phys_cut_first = (i == 0 and phys_cut_left)
+    is_phys_cut_last = (i == n - 1 and phys_cut_right)
+
+    # 物理切割首帧：右侧黑边（right_margin）对齐，不能用绝对 x1
+    # 各帧 raw_w 不同，用 right_margin = w_k - x1_k 来定位 x1 更准确
+    if is_phys_cut_first:
+        if j is not None:
+            _, _, x1_j, _, w_j, _ = per_frame_data[i - j]
+            right_margin = w_j - x1_j
+            x1_infer = w_i - right_margin
+            x0_infer = x1_infer - crop_w
+        elif k is not None and j is None:
+            # 只有右侧帧 → 用其右侧黑边宽度定位本帧 x1
+            _, _, x1_k, _, w_k, _ = per_frame_data[i + k]
+            right_margin = w_k - x1_k
+            x1_infer = w_i - right_margin
+            x0_infer = x1_infer - crop_w
         else:
-            boxes.append((x, y, x + cw, y + ch))
+            internal_x0 = [per_frame_data[idx][0] for idx in range(1, n - 1)]
+            x0_infer = int(np.median(internal_x0)) if internal_x0 else 0
+            x1_infer = x0_infer + crop_w
 
-    x0 = max(b[0] for b in boxes)
-    y0 = max(b[1] for b in boxes)
-    x1 = min(b[2] for b in boxes)
-    y1 = min(b[3] for b in boxes)
+    # 物理切割末帧：只能用右帧 x0（左边界对齐），不能用左帧 x1
+    elif is_phys_cut_last:
+        if k is not None:
+            x0_k, _, _, _, _, _ = per_frame_data[i + k]
+            x0_infer = x0_k
+            x1_infer = x0_infer + crop_w
+        elif j is not None and k is None:
+            # 只有左侧帧 → 用左帧 x0 对齐左侧
+            x0_j, _, _, _, _, _ = per_frame_data[i - j]
+            x0_infer = x0_j
+            x1_infer = x0_infer + crop_w
+        else:
+            internal_x0 = [per_frame_data[idx][0] for idx in range(1, n - 1)]
+            x0_infer = int(np.median(internal_x0)) if internal_x0 else 0
+            x1_infer = x0_infer + crop_w
 
-    if x1 <= x0 or y1 <= y0:
-        h = strip_crops[0].shape[0]
-        w = strip_crops[0].shape[1]
-        return (pad, pad, w - pad, h - pad)
+    # 普通帧：左侧帧更近 → x1 对齐；右侧帧更近 → x0 对齐
+    elif j is not None and (k is None or j <= k):
+        _, _, x1_j, _, _, _ = per_frame_data[i - j]
+        x1_infer = x1_j
+        x0_infer = x1_infer - crop_w
+    elif k is not None:
+        x0_k, _, _, _, _, _ = per_frame_data[i + k]
+        x0_infer = x0_k
+        x1_infer = x0_infer + crop_w
+    else:
+        internal_x0 = [per_frame_data[idx][0] for idx in range(1, n - 1)]
+        x0_infer = int(np.median(internal_x0)) if internal_x0 else 0
+        x1_infer = x0_infer + crop_w
 
-    return (max(0, x0 - pad), max(0, y0 - pad),
-            x1 + pad, y1 + pad)
+    x0_clamped = max(0, min(x0_infer, w_i - crop_w))
+    x1_clamped = min(w_i, x0_clamped + crop_w)
+
+    return (x0_clamped, x1_clamped)
+
+
+# ════════════════════════════════════════════════════════════════
+#  两种裁切模式的完整批处理
+# ════════════════════════════════════════════════════════════════
+
+
+def _compute_perframe_trim_bounds(strip_crops: list[np.ndarray],
+                                  pad: int = TRIM_PAD,
+                                  phys_cut_left: bool = False,
+                                  phys_cut_right: bool = False
+                                  ) -> list[tuple[int, int, int, int]]:
+    """Per-frame 裁切：逐帧检测 + 跨帧验证 + 推断裁剪（PRD §per-frame）。
+
+    流程：
+      1. 检测各帧内容区边界框
+      2. 跨帧验证检测结果，标记识别错误
+      3. 正确识别的内部帧：保留自身检测范围
+      4. 错误的内部帧 + 首末帧：推断裁剪
+
+    返回 list of (x0, y0, x1, y1) 每帧裁切范围。
+    """
+    per_frame = _detect_all_frame_bboxes(strip_crops, pad=pad)
+    n = len(strip_crops)
+    valid, stats = _validate_frame_detections(per_frame, n,
+                                                phys_cut_left=phys_cut_left,
+                                                phys_cut_right=phys_cut_right)
+
+    # 取内部帧内容宽度中位数（偶数选偏大），排除无黑边检测的帧
+    internal_widths = [per_frame[i][2] - per_frame[i][0]
+                       for i in range(1, n - 1)
+                       if (per_frame[i][4] - (per_frame[i][2] - per_frame[i][0])) >= 10]
+    median_w = int(_pick_median_even_larger(internal_widths)) if internal_widths else 0
+
+    results = []
+    for i in range(n):
+        x0, y0, x1, y1, w, h = per_frame[i]
+        is_firstlast = (i == 0 or i == n - 1)
+
+        if not valid[i]:
+            # 识别错误 → 推断裁剪
+            x0, x1 = _infer_frame_bounds(i, per_frame, valid, median_w,
+                                          phys_cut_left=phys_cut_left,
+                                          phys_cut_right=phys_cut_right)
+            valid[i] = True
+            # 更新per_frame数据供后续帧参考
+            pf_list = list(per_frame[i])
+            pf_list[0], pf_list[2] = x0, x1
+            per_frame[i] = tuple(pf_list)
+        elif is_firstlast and valid[i]:
+            # 首末帧有效 → 保留原检测
+            pass
+        else:
+            # 正确识别 → 保留自身检测
+            pass
+
+        if (x1 - x0) < w * TRIM_MIN_SIZE or (y1 - y0) < h * TRIM_MIN_SIZE:
+            x0, y0, x1, y1 = 0, 0, w, h
+
+        results.append((x0, y0, x1, y1))
+
+    return results
+
+
+def _compute_uniform_trim(strip_crops: list[np.ndarray], pad: int = TRIM_PAD,
+                          phys_cut_left: bool = False,
+                          phys_cut_right: bool = False
+                          ) -> list[tuple[int, int, int, int]]:
+    """统一裁切：相同尺寸 + 跨帧验证 + 推断裁剪（PRD §uniform）。
+
+    流程：
+      1. 检测各帧内容区边界框
+      2. 跨帧验证检测结果，标记识别错误
+      3. 取内部帧内容宽度中位数为统一裁切宽度（偶数选偏大）
+      4. 正确识别的帧：从检测到的 x0 开始切统一宽度
+      5. 错误识别的帧：推断 x0，切统一宽度
+      6. 首末帧宽度 < 中位数时保留原检测（物理切割变窄）
+
+    返回 list of (x0, y0, x1, y1) 每帧裁切范围。
+    """
+    per_frame = _detect_all_frame_bboxes(strip_crops, pad=0)
+    n = len(strip_crops)
+    valid, stats = _validate_frame_detections(per_frame, n,
+                                                phys_cut_left=phys_cut_left,
+                                                phys_cut_right=phys_cut_right)
+
+    # 统一裁切宽度 = 内部帧内容宽度中位数（偶数选偏大），排除无黑边检测的帧
+    internal_widths = [per_frame[i][2] - per_frame[i][0]
+                       for i in range(1, n - 1)
+                       if (per_frame[i][4] - (per_frame[i][2] - per_frame[i][0])) >= 10]
+    if internal_widths:
+        crop_w = int(_pick_median_even_larger(internal_widths))
+    else:
+        crop_w = strip_crops[0].shape[1]
+
+    # 行方向共识
+    y0_vals = [p[1] for p in per_frame]
+    y1_vals = [p[3] for p in per_frame]
+    cy0 = int(np.median(y0_vals))
+    cy1 = int(np.median(y1_vals))
+
+    results = []
+    for i in range(n):
+        x0, _, x1, _, w, h = per_frame[i]
+        orig_x0, orig_x1 = x0, x1  # 保存原始检测值
+        is_firstlast = (i == 0 or i == n - 1)
+
+        if not valid[i]:
+            # 识别错误 → 推断裁剪，标记valid供后续帧参考
+            x0, x1 = _infer_frame_bounds(i, per_frame, valid, crop_w,
+                                          phys_cut_left=phys_cut_left,
+                                          phys_cut_right=phys_cut_right)
+            valid[i] = True
+            # 更新per_frame数据供后续帧的inference使用
+            pf_list = list(per_frame[i])
+            pf_list[0], pf_list[2] = x0, x1
+            per_frame[i] = tuple(pf_list)
+        elif is_firstlast and valid[i]:
+            # 首末帧有效 → 保留原检测（可能不对称）
+            pass
+        else:
+            # 正确识别 → 从检测到的 x0 开始，切 crop_w 宽度
+            x1 = min(w, x0 + crop_w)
+
+        # 统一保护：帧无法容纳crop_w时
+        right_ok = (w - orig_x1) > 5 and (w - orig_x1) < min(120, w * 0.15)
+        if x0 + crop_w > w:
+            if w < crop_w:
+                x0, x1 = orig_x0, orig_x1  # 太窄，保留原检测
+            elif right_ok:
+                x0 = max(0, orig_x1 - crop_w)
+                x1 = x0 + crop_w
+            else:
+                x0 = orig_x0
+                x1 = min(w, x0 + crop_w)
+        elif not valid[i] and x1 > orig_x1 and right_ok:
+            x0 = max(0, orig_x1 - crop_w)           # 右对齐
+            x1 = x0 + crop_w
+
+        by0 = max(0, cy0 - pad)
+        by1 = min(h, cy1 + pad)
+
+        if (x1 - x0) < w * TRIM_MIN_SIZE or (by1 - by0) < h * TRIM_MIN_SIZE:
+            x0, by0, x1, by1 = 0, 0, w, h
+
+        results.append((x0, by0, x1, by1))
+
+    return results
 
 
 # ════════════════════════════════════════════════════════════════
@@ -561,24 +943,32 @@ def process_image(image: np.ndarray, args) -> tuple[int, int]:
             x0, x1 = boundaries[i], boundaries[i + 1]
             raw_crops.append(strip[:, x0:x1].copy())
 
+        # 物理切割检测：首帧左侧=strip左边缘，末帧右侧=strip右边缘
+        phys_cut_left = (boundaries[0] == 0)
+        phys_cut_right = (boundaries[-1] == strip.shape[1])
+
         if args.trim == 'none':
             final_crops = raw_crops
         elif args.trim == 'uniform':
-            ux0, uy0, ux1, uy1 = _compute_uniform_trim(raw_crops)
-            sh = strip.shape[0]
+            trim_bounds = _compute_uniform_trim(raw_crops,
+                                                phys_cut_left=phys_cut_left,
+                                                phys_cut_right=phys_cut_right)
             final_crops = []
-            for crop in raw_crops:
-                cw = crop.shape[1]
-                cx0 = max(0, ux0)
-                cx1 = min(cw, ux1)
-                cy0 = max(0, uy0)
-                cy1 = min(sh, uy1)
-                if cx1 <= cx0 or cy1 <= cy0:
+            for crop, (x0, y0, x1, y1) in zip(raw_crops, trim_bounds):
+                if (x1 - x0) < crop.shape[1] * TRIM_MIN_SIZE or (y1 - y0) < crop.shape[0] * TRIM_MIN_SIZE:
                     final_crops.append(crop)
                 else:
-                    final_crops.append(crop[cy0:cy1, cx0:cx1].copy())
-        else:
-            final_crops = [trim_black_border(c) for c in raw_crops]
+                    final_crops.append(crop[y0:y1, x0:x1].copy())
+        else:  # per-frame
+            trim_bounds = _compute_perframe_trim_bounds(raw_crops,
+                                                         phys_cut_left=phys_cut_left,
+                                                         phys_cut_right=phys_cut_right)
+            final_crops = []
+            for crop, (x0, y0, x1, y1) in zip(raw_crops, trim_bounds):
+                if (x1 - x0) < crop.shape[1] * TRIM_MIN_SIZE or (y1 - y0) < crop.shape[0] * TRIM_MIN_SIZE:
+                    final_crops.append(crop)
+                else:
+                    final_crops.append(crop[y0:y1, x0:x1].copy())
 
         for i, crop in enumerate(final_crops):
             total += 1
@@ -724,8 +1114,8 @@ def main():
     parser.add_argument("--cols", type=int, default=None,
                         help="每段画幅数量 (默认: 自动检测)")
     parser.add_argument("--trim", choices=["none", "per-frame", "uniform"],
-                        default="per-frame",
-                        help="裁切模式: none=不裁, per-frame=逐帧独立裁(默认), "
+                        default="uniform",
+                        help="裁切模式: none=不裁, per-frame=逐帧独立裁, "
                              "uniform=同段统一裁(推荐保证尺寸一致)")
     parser.add_argument("--no-trim", action="store_true",
                         help="等价于 --trim none (快捷方式)")
