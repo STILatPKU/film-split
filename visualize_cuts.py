@@ -30,6 +30,7 @@ from split_film import (
     _compute_uniform_trim,
     auto_detect_num_frames,
     read_tiff,
+    _add_shared_args,
 )
 
 # ── 颜色常量 (BGR) ──
@@ -91,21 +92,21 @@ def visualize_strip_cuts(strip: np.ndarray, boundaries: list[int],
 def visualize_trim_boxes(strip: np.ndarray, boundaries: list[int],
                          trim_mode: str = "per-frame",
                          scale: float = 1.0,
-                         num_frames: int = 0) -> np.ndarray:
+                         num_frames: int = 0,
+                         trim_boxes: list | None = None) -> np.ndarray:
     """画出每张照片的黑边裁切框位置，返回可视化图 (BGR uint8)。"""
     gray = cv2.cvtColor(strip, cv2.COLOR_RGB2GRAY) if strip.ndim == 3 else strip
     gray8 = cv2.normalize(gray, None, 0, 255, cv2.NORM_MINMAX).astype(np.uint8)
     vis = cv2.cvtColor(gray8, cv2.COLOR_GRAY2BGR)
 
     num = len(boundaries) - 1
-    raw_crops = [strip[:, boundaries[i]:boundaries[i+1]].copy()
-                 for i in range(num)]
-
-    # 用主算法的 _compute_perframe_trim_bounds / _compute_uniform_trim 计算裁切框
-    if trim_mode == "uniform" and num > 1:
-        trim_boxes = _compute_uniform_trim(raw_crops, period=0)
-    else:
-        trim_boxes = _compute_perframe_trim_bounds(raw_crops, period=0)
+    if trim_boxes is None:
+        raw_crops = [strip[:, boundaries[i]:boundaries[i+1]].copy()
+                     for i in range(num)]
+        if trim_mode == "uniform" and num > 1:
+            trim_boxes = _compute_uniform_trim(raw_crops, pad=0)
+        else:
+            trim_boxes = _compute_perframe_trim_bounds(raw_crops, pad=0)
 
     if scale != 1.0:
         vis = _downscale(vis, scale)
@@ -153,21 +154,27 @@ def visualize_dark_profile(strip: np.ndarray, boundaries: list[int],
     p_norm = cv2.normalize(profile, None, 0, 255, cv2.NORM_MINMAX).astype(np.uint8)
     n = len(p_norm)
 
-    # 创建剖面图：宽 = profile 长度，高 = 200px
-    prof_h = 200
-    prof_img = np.ones((prof_h, max(n, 800), 3), dtype=np.uint8) * 255
+    # 创建剖面图：保持与原胶片段相同的宽高比
+    # 限制最大宽高，避免输出图过大
+    aspect = n / h_strip if h_strip > 0 else 1.0
+    MAX_PROF_W = 2000
+    prof_h = min(200, h_strip)
+    prof_w = min(int(round(prof_h * aspect)), MAX_PROF_W)
+    if prof_w < 400:
+        prof_w = 400  # 保证至少能看清
+    prof_img = np.ones((prof_h, prof_w, 3), dtype=np.uint8) * 255
 
     # 画 profile 曲线
     for x in range(n - 1):
         y1 = prof_h - 1 - int(float(p_norm[x].item()) / 255.0 * (prof_h - 20))
         y2 = prof_h - 1 - int(float(p_norm[x + 1].item()) / 255.0 * (prof_h - 20))
-        x1_p = int(x / n * (prof_img.shape[1] - 1))
-        x2_p = int((x + 1) / n * (prof_img.shape[1] - 1))
+        x1_p = int(x / n * (prof_w - 1))
+        x2_p = int((x + 1) / n * (prof_w - 1))
         cv2.line(prof_img, (x1_p, y1), (x2_p, y2), (80, 80, 80), 1)
 
     # 画切割线
     for i, b in enumerate(boundaries):
-        bx = int(b / n * (prof_img.shape[1] - 1))
+        bx = int(b / n * (prof_w - 1))
         cv2.line(prof_img, (bx, 0), (bx, prof_h - 1), COLOR_CUT, 2)
         cv2.putText(prof_img, str(i), (bx - 8, prof_h - 8),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.5, COLOR_CUT, 1)
@@ -202,7 +209,7 @@ def process_and_visualize(tiff_path: str, args) -> None:
     # ── 检测胶卷条带 ──
     print("  ▶ 检测胶卷条带...")
     try:
-        strips = find_film_strips(img, debug=False)
+        strips = find_film_strips(img, debug=False, no_warp=args.no_warp)
     except RuntimeError as e:
         print(f"  ❌ 错误: {e}")
         return
@@ -233,7 +240,8 @@ def process_and_visualize(tiff_path: str, args) -> None:
         print(f"     去白边后: {strip_trimmed.shape[1]}×{strip_trimmed.shape[0]}")
 
         # 检测切分边界
-        boundaries, period = detect_frame_boundaries(strip_trimmed, num_cols)
+        boundaries, period = detect_frame_boundaries(strip_trimmed, num_cols,
+                                                      cut_period=args.cut)
         widths = [boundaries[i+1] - boundaries[i] for i in range(num_cols)]
 
         print(f"     周期: {period}px")
@@ -250,11 +258,33 @@ def process_and_visualize(tiff_path: str, args) -> None:
         cv2.imwrite(out_cuts, vis)
         print(f"     📄 切割线图: {out_cuts}")
 
+        # ── 计算裁切框并输出各帧内容位置 ──
+        raw_crops = [strip_trimmed[:, boundaries[i]:boundaries[i+1]].copy()
+                     for i in range(num_cols)]
+        phys_cut_left = (boundaries[0] == 0)
+        phys_cut_right = (boundaries[-1] == strip_trimmed.shape[1])
+        if args.trim_mode == "uniform" and num_cols > 1:
+            trim_boxes = _compute_uniform_trim(raw_crops, pad=0,
+                                               phys_cut_left=phys_cut_left,
+                                               phys_cut_right=phys_cut_right)
+        else:
+            trim_boxes = _compute_perframe_trim_bounds(raw_crops, pad=0,
+                                                       phys_cut_left=phys_cut_left,
+                                                       phys_cut_right=phys_cut_right)
+
+        print(f"     裁切模式: {args.trim_mode}  裁切框 (x0,y0,x1,y1):")
+        for fi, (bx0, by0, bx1, by1) in enumerate(trim_boxes):
+            rw, rh = raw_crops[fi].shape[1], raw_crops[fi].shape[0]
+            cw, ch = bx1 - bx0, by1 - by0
+            lm, rm, tm, bm = bx0, rw - bx1, by0, rh - by1
+            print(f"       帧{fi+1}: ({bx0},{by0},{bx1},{by1})  {cw}×{ch}  L{lm} R{rm} T{tm} B{bm}")
+
         # ── 保存黑边裁切可视化 ──
         trim_vis = visualize_trim_boxes(strip_trimmed, boundaries,
                                         trim_mode=args.trim_mode,
                                         scale=vis_scale,
-                                        num_frames=num_cols)
+                                        num_frames=num_cols,
+                                        trim_boxes=trim_boxes)
         out_trim = os.path.join(outdir, f"{base}_段{si}_裁切框.png")
         cv2.imwrite(out_trim, trim_vis)
         print(f"     📄 裁切框图: {out_trim}")
@@ -281,22 +311,15 @@ def main():
                "  %(prog)s 图像001.tif --scale 0.3 --profile\n",
     )
     parser.add_argument("inputs", nargs="+", help="输入 TIFF 文件路径")
-    parser.add_argument("--cols", type=int, default=None,
-                        help="每段画幅数量 (默认: 自动检测)")
-    parser.add_argument("--strips", type=int, default=None,
-                        help="最多处理前 N 条胶卷段")
+    _add_shared_args(parser)
     parser.add_argument("--scale", type=float, default=None,
                         help="可视化缩放比例 (默认: 自动缩小到 3000px 最长边)")
-    parser.add_argument("--trim-mode", choices=["per-frame", "uniform", "none"],
-                        default="per-frame",
-                        help="裁切模式 (默认: per-frame)")
     parser.add_argument("--profile", action="store_true",
                         help="同时输出暗像素剖面图")
     parser.add_argument("--output-dir", "-o", default="debug_visualize",
                         help="输出目录 (默认: debug_visualize)")
-    parser.add_argument("--verbose", "-v", action="store_true",
-                        help="详细输出")
     args = parser.parse_args()
+    args.trim_mode = args.trim  # 共用 _add_shared_args 的 --trim
 
     for tiff_path in args.inputs:
         if not os.path.exists(tiff_path):

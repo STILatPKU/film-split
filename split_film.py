@@ -159,7 +159,8 @@ def _four_point_warp(image: np.ndarray, pts: np.ndarray) -> np.ndarray:
 
 
 def find_film_strips(image: np.ndarray, min_area_ratio: float = 0.05,
-                     debug: bool = False) -> list[np.ndarray]:
+                     debug: bool = False,
+                     no_warp: bool = False) -> list[np.ndarray]:
     """在扫描件中找到所有胶卷条带，透视矫正为水平矩形。"""
     h, w = image.shape[:2]
     total_area = h * w
@@ -227,7 +228,16 @@ def find_film_strips(image: np.ndarray, min_area_ratio: float = 0.05,
 
     warped_strips = []
     for _, quad in candidates:
-        strip = _four_point_warp(image, quad)
+        if not no_warp:
+            strip = _four_point_warp(image, quad)
+        else:
+            # 直接矩形裁剪（不矫正旋转/透视）
+            pts = quad.astype(np.int32)
+            x0, y0 = pts.min(axis=0)
+            x1, y1 = pts.max(axis=0)
+            x0, y0 = max(0, x0), max(0, y0)
+            x1, y1 = min(image.shape[1], x1), min(image.shape[0], y1)
+            strip = image[y0:y1, x0:x1].copy()
         if strip.shape[0] > strip.shape[1]:
             strip = cv2.rotate(strip, cv2.ROTATE_90_CLOCKWISE)
         warped_strips.append(strip)
@@ -296,16 +306,29 @@ def _estimate_period(profile: np.ndarray, num_frames: int) -> int:
         for p in range(max(lo, p0 - search_radius), min(hi, p0 + search_radius + 1), search_step):
             if p < 5 or p * num_frames >= n:
                 continue
-            off = _find_best_phase(profile, p)
-            rng = list(range(off, n, p))
-            if len(rng) < num_frames:
-                continue
-            cuts = rng[1:num_frames]
-            if len(cuts) != num_frames - 1:
-                continue
-            score = _score_cuts(profile, cuts)
-            if score > best_score:
-                best_score = score
+            # 多候选相位：取 _find_best_phase（黑暗最优）+ offset=0 + 均匀间隔
+            # 用 _score_cuts（含宽度均匀性）选最优相位，而非只取最暗偏移
+            off_darkest = _find_best_phase(profile, p)
+            phase_candidates = {0, off_darkest}
+            for extra in range(0, p, max(1, p // 5)):
+                phase_candidates.add(extra)
+
+            best_off_score = NEG_INF
+            best_cuts = None
+            for off in phase_candidates:
+                rng = list(range(off, n, p))
+                if len(rng) < num_frames:
+                    continue
+                cuts = rng[1:num_frames]
+                if len(cuts) != num_frames - 1:
+                    continue
+                s = _score_cuts(profile, cuts)
+                if s > best_off_score:
+                    best_off_score = s
+                    best_cuts = cuts
+
+            if best_cuts is not None and best_off_score > best_score:
+                best_score = best_off_score
                 best_p = p
     return best_p
 
@@ -334,7 +357,8 @@ def _score_cuts(profile: np.ndarray, cuts: list[int]) -> float:
     return strength - CV_PENALTY_WEIGHT * cv_w
 
 
-def detect_frame_boundaries(strip: np.ndarray, num_frames: int
+def detect_frame_boundaries(strip: np.ndarray, num_frames: int,
+                            cut_period: int | None = None
                             ) -> tuple[list[int], int]:
     """
     检测胶卷条中 num_frames 张画幅的垂直切分边界。
@@ -343,12 +367,14 @@ def detect_frame_boundaries(strip: np.ndarray, num_frames: int
     锁定到实际片基黑带后反算校准周期，最后严格等差排列。
     这消除了自相关周期的小偏差导致的累积漂移。
 
+    若 cut_period 指定，跳过自相关估计，直接使用指定周期。
+
     返回 (boundaries, period):
       boundaries = [0, x1, ..., x_{N-1}, W]
       period = 估计的周期（像素）
     """
     profile = _dark_column_profile(strip)
-    period = _estimate_period(profile, num_frames)
+    period = cut_period if cut_period is not None else _estimate_period(profile, num_frames)
     w = strip.shape[1]
 
     if num_frames <= 2:
@@ -547,13 +573,10 @@ def _validate_frame_detections(per_frame_data: list, num_frames: int,
       1. 内容宽度 > 内部中位数 × 1.02 → invalid（包含邻域黑带）
       2. 首帧右侧黑边 > 平均值 × 2.0 → invalid
       3. 末帧左侧黑边 > 平均值 × 2.0 → invalid
-      4. 物理切割首帧且 left_m == 0 → valid（严格检查，缺左黑边）
-      5. 物理切割末帧且 right_m == 0 → valid（严格检查，缺右黑边）
-      6. 内容宽度 < 内部中位数 × 0.975 → invalid（偏窄）
+      4. 物理切割首帧且 left_m == 0 → valid（物理切割导致内容偏窄）
+      5. 物理切割末帧且 right_m == 0 → valid（物理切割导致内容偏窄）
+      6. 内容宽度 < 内部中位数 × 0.975 → invalid（并非物理切割导致的偏窄）
       7. 否则 → valid
-
-    注意：物理切割侧残留黑边 > 0 会导致帧被标记为 invalid，
-    此时转由 _infer_frame_bounds 用 right_margin/left_margin 修正。
 
     返回:
       valid_flags: list[bool] — 每帧是否被正确识别
@@ -632,9 +655,8 @@ def _validate_frame_detections(per_frame_data: list, num_frames: int,
             elif is_last and left_bad:
                 valid[idx] = False
             # 条件2：物理切割且切割侧没有识别黑边 → 合格
-            elif is_phys_cut:
-                cut_side_ok = (is_first and left_m == 0) or (is_last and right_m == 0)
-                valid[idx] = cut_side_ok
+            elif is_phys_cut and ((is_first and left_m == 0) or (is_last and right_m == 0)):
+                valid[idx] = True
             # 条件3：内容偏窄 → 不合格
             elif fw < median_w * 0.975:
                 valid[idx] = False
@@ -683,12 +705,16 @@ def _infer_frame_bounds(i: int, per_frame_data: list, valid: list[bool],
     # 向两侧找最近正确帧
     k = None  # 右侧距离
     for t in range(1, n - i):
+        if i + t > n - 1:
+            break
         if valid[i + t]:
             k = t
             break
 
     j = None  # 左侧距离
     for t in range(1, i + 1):
+        if i - t < 0:
+            break
         if valid[i - t]:
             j = t
             break
@@ -712,9 +738,12 @@ def _infer_frame_bounds(i: int, per_frame_data: list, valid: list[bool],
             x1_infer = w_i - right_margin
             x0_infer = x1_infer - crop_w
         else:
-            internal_x0 = [per_frame_data[idx][0] for idx in range(1, n - 1)]
-            x0_infer = int(np.median(internal_x0)) if internal_x0 else 0
-            x1_infer = x0_infer + crop_w
+            # 无邻近正确帧 → 用内部帧右侧黑边中位数定位 x1，再反推 x0
+            internal_right = [per_frame_data[idx][4] - per_frame_data[idx][2]
+                              for idx in range(1, n - 1)]
+            right_margin = int(np.median(internal_right)) if internal_right else 0
+            x1_infer = w_i - right_margin
+            x0_infer = max(0, x1_infer - crop_w)
 
     # 物理切割末帧：只能用右帧 x0（左边界对齐），不能用左帧 x1
     elif is_phys_cut_last:
@@ -746,8 +775,8 @@ def _infer_frame_bounds(i: int, per_frame_data: list, valid: list[bool],
         x0_infer = int(np.median(internal_x0)) if internal_x0 else 0
         x1_infer = x0_infer + crop_w
 
-    x0_clamped = max(0, min(x0_infer, w_i - crop_w))
-    x1_clamped = min(w_i, x0_clamped + crop_w)
+    x0_clamped = max(0, x0_infer)
+    x1_clamped = min(w_i, x1_infer)
 
     return (x0_clamped, x1_clamped)
 
@@ -854,7 +883,6 @@ def _compute_uniform_trim(strip_crops: list[np.ndarray], pad: int = TRIM_PAD,
     results = []
     for i in range(n):
         x0, _, x1, _, w, h = per_frame[i]
-        orig_x0, orig_x1 = x0, x1  # 保存原始检测值
         is_firstlast = (i == 0 or i == n - 1)
 
         if not valid[i]:
@@ -872,22 +900,12 @@ def _compute_uniform_trim(strip_crops: list[np.ndarray], pad: int = TRIM_PAD,
             pass
         else:
             # 正确识别 → 从检测到的 x0 开始，切 crop_w 宽度
-            x1 = min(w, x0 + crop_w)
-
-        # 统一保护：帧无法容纳crop_w时
-        right_ok = (w - orig_x1) > 5 and (w - orig_x1) < min(120, w * 0.15)
-        if x0 + crop_w > w:
-            if w < crop_w:
-                x0, x1 = orig_x0, orig_x1  # 太窄，保留原检测
-            elif right_ok:
-                x0 = max(0, orig_x1 - crop_w)
+            if x0 + crop_w <= w:
                 x1 = x0 + crop_w
             else:
-                x0 = orig_x0
-                x1 = min(w, x0 + crop_w)
-        elif not valid[i] and x1 > orig_x1 and right_ok:
-            x0 = max(0, orig_x1 - crop_w)           # 右对齐
-            x1 = x0 + crop_w
+                # x0 偏右导致溢出 → 用原始检测 x1 右对齐（保留右侧黑边）
+                x1 = per_frame[i][2]
+                x0 = max(0, x1 - crop_w)
 
         by0 = max(0, cy0 - pad)
         by1 = min(h, cy1 + pad)
@@ -910,7 +928,7 @@ def process_image(image: np.ndarray, args) -> tuple[int, int]:
     if args.verbose:
         print("▶ 检测胶卷条带并透视矫正...")
 
-    strips = find_film_strips(image, debug=args.debug)
+    strips = find_film_strips(image, debug=args.debug, no_warp=args.no_warp)
 
     if args.strips is not None and args.strips < len(strips):
         strips = strips[:args.strips]
@@ -930,7 +948,8 @@ def process_image(image: np.ndarray, args) -> tuple[int, int]:
 
     for si, strip in enumerate(strips, 1):
         strip = strip_white_margins(strip)
-        boundaries, period = detect_frame_boundaries(strip, num_cols)
+        boundaries, period = detect_frame_boundaries(strip, num_cols,
+                                                      cut_period=args.cut)
 
         if args.verbose:
             widths = [boundaries[i + 1] - boundaries[i] for i in range(num_cols)]
@@ -1097,6 +1116,28 @@ def auto_detect_num_frames(strip: np.ndarray) -> int:
     return best_num
 
 
+def _add_shared_args(parser: argparse.ArgumentParser) -> None:
+    """添加共享命令行参数（split_film 和 visualize_cuts 通用）。"""
+    parser.add_argument("--strips", "--rows", type=int, default=None, dest="strips",
+                        help="最多处理前 N 条胶卷段 (默认: 全部)")
+    parser.add_argument("--cols", type=int, default=None,
+                        help="每段画幅数量 (默认: 自动检测)")
+    parser.add_argument("--trim", choices=["none", "per-frame", "uniform"],
+                        default="uniform",
+                        help="裁切模式: none=不裁, per-frame=逐帧独立裁, "
+                             "uniform=同段统一裁(推荐保证尺寸一致)")
+    parser.add_argument("--no-trim", action="store_true",
+                        help="等价于 --trim none (快捷方式)")
+    parser.add_argument("--cut", type=int, default=None,
+                        help="指定切割间距（像素），覆盖自动检测的周期")
+    parser.add_argument("--no-warp", action="store_true",
+                        help="关闭透视校正，改用矩形裁剪（避免重采样误差）")
+    parser.add_argument("--debug", action="store_true",
+                        help="保存调试图像到 debug/")
+    parser.add_argument("--verbose", "-v", action="store_true",
+                        help="详细输出")
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="split_film.py — 自动识别胶片扫描件中的胶卷照片，提取为单张图片。",
@@ -1109,20 +1150,7 @@ def main():
     parser.add_argument("--outdir", default="output_frames",
                         help="输出根目录 (默认: output_frames)")
     parser.add_argument("--prefix", help="输出前缀 (默认: 输入文件名)")
-    parser.add_argument("--strips", "--rows", type=int, default=None, dest="strips",
-                        help="最多处理前 N 条胶卷段 (默认: 全部)")
-    parser.add_argument("--cols", type=int, default=None,
-                        help="每段画幅数量 (默认: 自动检测)")
-    parser.add_argument("--trim", choices=["none", "per-frame", "uniform"],
-                        default="uniform",
-                        help="裁切模式: none=不裁, per-frame=逐帧独立裁, "
-                             "uniform=同段统一裁(推荐保证尺寸一致)")
-    parser.add_argument("--no-trim", action="store_true",
-                        help="等价于 --trim none (快捷方式)")
-    parser.add_argument("--debug", action="store_true",
-                        help="保存调试图像到 debug/")
-    parser.add_argument("--verbose", "-v", action="store_true",
-                        help="详细输出")
+    _add_shared_args(parser)
     args = parser.parse_args()
 
     if args.no_trim:
